@@ -1,0 +1,1 @@
+{ "type": "module", "private": true, "scripts": { "ejemplo": "node ejemplo.js", "test": "node --test" } }
