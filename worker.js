@@ -66,8 +66,10 @@
      POST /api/citas/nota  (panel interno · agrega una nota de seguimiento a una cita)
      POST /api/citas/editar (panel interno · cambia servicio, sucursal, fecha/hora
                              y datos del paciente de una cita que aún no ha pasado)
-     POST /api/citas/cancelar (panel interno · cancela una cita: queda en el
-                             historial con estado 'Cancelada', no solo borrada)
+     POST /api/citas/cancelar (panel interno · cancela una cita SIN borrarla: queda
+                             en el calendario como "CANCELADA · …" (grafito,
+                             Disponible) y en el historial con estado 'Cancelada'.
+                             Acepta "motivo" opcional, que va en el sello)
      POST /api/bloqueos        (panel interno · lista vacaciones/feriados/cierres)
      POST /api/bloqueos/crear  (panel interno · bloquea días en una sucursal o en ambas)
      POST /api/bloqueos/borrar (panel interno · quita un bloqueo)
@@ -196,6 +198,37 @@ async function getToken(env) {
   return data.access_token;
 }
 
+/* ── citas canceladas ──
+   Cancelar NO borra el evento: queda en "Citas web" como registro de lo que
+   hizo esa paciente (título "CANCELADA · …", color grafito, sello de quién y
+   cuándo, y marcado "Disponible" para que ya no ocupe cabina). Esto reconoce
+   las dos formas: las nuevas (que se quedan) y las viejas (borradas antes de
+   este cambio, que Google devuelve con status 'cancelled'). */
+const COLOR_CANCELADA = '8';       // Graphite en Google Calendar
+const esCancelada = ev => !!ev && (
+  ev.status === 'cancelled' ||
+  /^\s*CANCELADA\b/i.test(ev.summary || '') ||
+  !!(ev.extendedProperties && ev.extendedProperties.private &&
+    ev.extendedProperties.private.estado === 'cancelada')
+);
+const sinPrefijoCancelada = t => String(t || '').replace(/^\s*CANCELADA\s*·\s*/i, '');
+
+/* Marca una cita como cancelada sin borrarla. Devuelve la respuesta de Google. */
+async function marcarCancelada(base, token, ev, sello) {
+  const priv = (ev.extendedProperties && ev.extendedProperties.private) || {};
+  return fetch(base, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      summary: `CANCELADA · ${sinPrefijoCancelada(ev.summary)}`.slice(0, 300),
+      description: ((ev.description || '').trim() + '\n\n' + sello).trim(),
+      transparency: 'transparent',
+      colorId: COLOR_CANCELADA,
+      extendedProperties: { private: { ...priv, estado: 'cancelada', canceladaEl: localNow().date } }
+    })
+  });
+}
+
 /* ── lectura de eventos ──
    No se usa freeBusy porque ese fusiona los solapamientos y no dejaría
    contar cuántas cabinas están realmente ocupadas.
@@ -224,7 +257,7 @@ async function leerCalendario(env, calendarId, timeMin, timeMax, esPersonal) {
   const cierraSucursal = []; // [inicio, fin, sucursal, idEvento] — cierra UNA sola sucursal (vacaciones/bloqueo con ubicación)
 
   for (const ev of data.items || []) {
-    if (ev.status === 'cancelled') continue;
+    if (esCancelada(ev)) continue;      // cancelada: queda de registro, no ocupa nada
 
     const forzado = CIERRE_TOTAL.test(ev.summary || '');
     // "Disponible" no bloquea, salvo que el título lo fuerce
@@ -409,7 +442,7 @@ async function citaDeToken(env, tk) {
    correo: si el enlace se reenvía a alguien más, no se le regalan sus datos. */
 function vistaCita(env, ev) {
   const desc = ev.description || '';
-  const cancelada = ev.status === 'cancelled' || !ev.start || !ev.start.dateTime;
+  const cancelada = esCancelada(ev) || !ev.start || !ev.start.dateTime;
   const t0 = ev.start && ev.start.dateTime ? new Date(ev.start.dateTime) : null;
   const t1 = t0 ? new Date((ev.end && ev.end.dateTime) || ev.start.dateTime) : null;
   const local = t0 ? new Date(t0.getTime() - 4 * 3600 * 1000).toISOString() : '';
@@ -421,7 +454,7 @@ function vistaCita(env, ev) {
     fecha: local.slice(0, 10),
     hora: local.slice(11, 16),
     duracion: t0 ? Math.max(0, Math.round((t1 - t0) / 60000)) : 0,
-    servicio: campo(desc, 'Servicio') || (ev.summary || '').split('·')[0].trim(),
+    servicio: campo(desc, 'Servicio') || sinPrefijoCancelada(ev.summary).split('·')[0].trim(),
     sucursal: sucKey ? SUCURSALES[sucKey].nombre : (ev.location || ''),
     nombre: campo(desc, 'Paciente') || '',
     nota: campo(desc, 'Nota del paciente'),
@@ -551,7 +584,8 @@ async function listarCitas(env, timeMin, timeMax) {
     const t1 = new Date((ev.end && (ev.end.dateTime || `${ev.end.date}T00:00:00${OFF}`)) || t0);
     const local = new Date(t0.getTime() - 4 * 3600 * 1000).toISOString();
 
-    const cancelada = ev.status === 'cancelled';
+    const cancelada = esCancelada(ev);
+    const titulo = sinPrefijoCancelada(ev.summary);
     const sucKey = claveSucursal(ev.location);
 
     filas.push({
@@ -560,13 +594,14 @@ async function listarCitas(env, timeMin, timeMax) {
       hora: local.slice(11, 16),
       duracion: Math.max(0, Math.round((t1 - t0) / 60000)),
       sucursal: sucKey ? SUCURSALES[sucKey].nombre : (ev.location || '—'),
-      nombre: campo(desc, 'Paciente') || (ev.summary || '').split('·').slice(1).join('·').trim(),
+      nombre: campo(desc, 'Paciente') || titulo.split('·').slice(1).join('·').trim(),
       telefono: campo(desc, 'Tel[ée]fono'),
       email: campo(desc, 'Correo'),
-      servicio: campo(desc, 'Servicio') || (ev.summary || '').split('·')[0].trim(),
+      servicio: campo(desc, 'Servicio') || titulo.split('·')[0].trim(),
       nota: campo(desc, 'Nota del paciente'),
       promos: /^Promociones:\s*S[ií]/im.test(desc),
       estado: cancelada ? 'Cancelada' : (t1.getTime() < ahora ? 'Atendida' : 'Agendada'),
+      cancelacion: cancelada ? (desc.match(/Cancelada por [^\n]*/i) || [''])[0] : '',
       origen: web ? 'Web' : 'Manual',
       diaCompleto: !ev.start.dateTime,
       creada: ev.created ? ev.created.slice(0, 10) : ''
@@ -579,13 +614,14 @@ async function listarCitas(env, timeMin, timeMax) {
       const ini = ev.start && (ev.start.dateTime || ev.start.date);
       if (!ini) continue;
       if (ev.start.date) continue;                        // día completo → bloqueo (vacaciones/cerrado), no es una cita
-      if (ev.transparency === 'transparent') continue;      // marcado "Disponible" → no es una cita real
+      const canceladaP = esCancelada(ev);
+      if (!canceladaP && ev.transparency === 'transparent') continue;  // marcado "Disponible" → no es una cita real
       const desc = ev.description || '';
       const t0 = new Date(ev.start.dateTime);
       const t1 = new Date((ev.end && ev.end.dateTime) || t0);
       const local = new Date(t0.getTime() - 4 * 3600 * 1000).toISOString();
 
-      const cancelada = ev.status === 'cancelled';
+      const cancelada = canceladaP;
       const sucKey = claveSucursal(ev.location);
 
       filas.push({
@@ -594,7 +630,7 @@ async function listarCitas(env, timeMin, timeMax) {
         hora: local.slice(11, 16),
         duracion: Math.max(0, Math.round((t1 - t0) / 60000)),
         sucursal: sucKey ? SUCURSALES[sucKey].nombre : '—',
-        nombre: campo(desc, 'Paciente') || ev.summary || '—',
+        nombre: campo(desc, 'Paciente') || sinPrefijoCancelada(ev.summary) || '—',
         telefono: campo(desc, 'Tel[ée]fono'),
         email: campo(desc, 'Correo'),
         servicio: campo(desc, 'Servicio') || '',
@@ -852,26 +888,16 @@ export default {
           return json({ ok: false, error: `Faltan menos de ${v.horasMinimas} horas para tu cita. Escríbenos por WhatsApp para cancelarla.` }, 409, request, env);
         }
 
-        /* Dejamos constancia de quién canceló ANTES de borrar: en el panel una
-           cita cancelada por la paciente y una borrada por la Dra. se ven
-           igual, y no es lo mismo. */
+        /* No se borra: la cita queda en el calendario como registro de que esta
+           paciente canceló (y desde dónde), y deja libre la cabina. */
         const sello = `Cancelada por la paciente desde el enlace del sitio el ${localNow().date}.`;
-        await fetch(base, {
-          method: 'PATCH',
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            summary: `CANCELADA · ${ev.summary || ''}`.slice(0, 300),
-            description: ((ev.description || '').trim() + '\n\n' + sello).trim()
-          })
-        }).catch(() => {});
-
-        const res = await fetch(base, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
-        if (!res.ok && res.status !== 404 && res.status !== 410) {
+        const res = await marcarCancelada(base, token, ev, sello);
+        if (!res.ok) {
           const d = await res.json().catch(() => ({}));
           return json({ ok: false, error: 'No pudimos cancelar tu cita: ' + ((d.error && d.error.message) || res.status) }, 502, request, env);
         }
 
-        // el calendario ya está libre; la constancia en la base es aparte
+        // la cabina ya quedó libre; la constancia en la base es aparte
         if (env.DB) {
           try {
             await env.DB.prepare("UPDATE citas SET estado = 'Cancelada' WHERE cita_id = ?").bind(tk.id).run();
@@ -979,7 +1005,7 @@ export default {
         if (!previa.ok) {
           return json({ ok: false, error: 'No se encontró esa cita: ' + ((ev.error && ev.error.message) || previa.status) }, 404, request, env);
         }
-        if (ev.status === 'cancelled') {
+        if (esCancelada(ev)) {
           return json({ ok: false, error: 'Esa cita está cancelada. Agenda una nueva en vez de editar esta.' }, 409, request, env);
         }
         if (!ev.start || !ev.start.dateTime) {
@@ -1339,13 +1365,12 @@ export default {
       }
 
       /* ── panel: cancelar una cita ──
-         Igual que cuando la paciente cancela desde su enlace (mismo sello,
-         mismo PATCH+DELETE), pero iniciado por la Dra. desde el panel. La cita
-         no desaparece sin dejar rastro: el título queda "CANCELADA · …", el
-         sello dice quién la canceló y desde dónde, y la fila en la base de
-         datos (tabla "citas") pasa a estado 'Cancelada' — así el historial
-         del paciente la sigue mostrando aunque el evento ya no esté en
-         Google Calendar. */
+         Igual que cuando la paciente cancela desde su enlace, pero iniciado por
+         la Dra. desde el panel. La cita NO se borra: se queda en Google
+         Calendar como registro de la paciente — título "CANCELADA · …", color
+         grafito, sello de quién la canceló y desde dónde, y marcada
+         "Disponible" para que la cabina quede libre. La fila en la base de
+         datos (tabla "citas") pasa a estado 'Cancelada'. */
       if (path === '/api/citas/cancelar' && request.method === 'POST') {
         if (!env.PANEL_CLAVE) return json({ ok: false, error: 'Falta el secret PANEL_CLAVE en Cloudflare.' }, 500, request, env);
         const b = await request.json().catch(() => ({}));
@@ -1366,28 +1391,23 @@ export default {
         if (!previa.ok) {
           return json({ ok: false, error: 'No se encontró esa cita: ' + ((ev.error && ev.error.message) || previa.status) }, 404, request, env);
         }
-        if (ev.status === 'cancelled') return json({ ok: false, error: 'Esa cita ya estaba cancelada.' }, 409, request, env);
+        if (esCancelada(ev)) return json({ ok: false, error: 'Esa cita ya estaba cancelada.' }, 409, request, env);
         if (!ev.start || !ev.start.dateTime) {
           return json({ ok: false, error: 'Eso es un bloqueo de día completo, no una cita.' }, 409, request, env);
         }
 
-        const sello = `Cancelada por la Dra. desde el panel el ${localNow().date}.`;
-        await fetch(base, {
-          method: 'PATCH',
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            summary: `CANCELADA · ${ev.summary || ''}`.slice(0, 300),
-            description: ((ev.description || '').trim() + '\n\n' + sello).trim()
-          })
-        }).catch(() => {});
-
-        const res = await fetch(base, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
-        if (!res.ok && res.status !== 404 && res.status !== 410) {
+        const motivo = String(b.motivo || '').trim().slice(0, 300);
+        const sello = `Cancelada por la Dra. desde el panel el ${localNow().date}.` + (motivo ? ` Motivo: ${motivo}` : '');
+        const res = await marcarCancelada(base, token, ev, sello);
+        if (!res.ok) {
           const d = await res.json().catch(() => ({}));
-          return json({ ok: false, error: 'No pudimos cancelar la cita: ' + ((d.error && d.error.message) || res.status) }, 502, request, env);
+          const msg = (d.error && d.error.message) || res.status;
+          return json({ ok: false, error: esPersonal
+            ? 'Esa cita está en el calendario personal de la Dra. y la API solo tiene permiso de lectura ahí: cancélala directo en Google Calendar.'
+            : 'No pudimos cancelar la cita: ' + msg }, 502, request, env);
         }
 
-        // el calendario ya quedó libre; la constancia en la base es aparte
+        // la cabina ya quedó libre; la constancia en la base es aparte
         if (env.DB) {
           try {
             await env.DB.prepare("UPDATE citas SET estado = 'Cancelada' WHERE cita_id = ?").bind(id).run();
@@ -1421,7 +1441,7 @@ export default {
         const token = await getToken(env);
         const items = await eventosDeCalendario(token, env.CAL_CITAS, instant(desde, 0), instant(addDays(hasta, 1), 0));
         const bloqueos = items
-          .filter(ev => ev.status !== 'cancelled' && ev.start && ev.start.date
+          .filter(ev => !esCancelada(ev) && ev.start && ev.start.date
             && (CIERRE_TOTAL.test(ev.summary || '') || ev.transparency !== 'transparent'))
           .map(ev => {
             const sucKey = claveSucursal(ev.location);
