@@ -359,6 +359,12 @@ const b64urlTxt = t => btoa(String.fromCharCode(...new TextEncoder().encode(t)))
 const deB64urlTxt = t => new TextDecoder().decode(
   Uint8Array.from(atob(t.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)));
 
+const norm = t => String(t || '').trim().toLowerCase();
+async function sha256hex(t) {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t));
+  return [...new Uint8Array(h)].map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
 async function firmarCita(env, payload) {
   const base = env.CITA_SECRET || env.PANEL_CLAVE;
   if (!base) throw new Error('Falta PANEL_CLAVE (o CITA_SECRET) para firmar los enlaces de cita.');
@@ -541,10 +547,13 @@ async function listarCitas(env, timeMin, timeMax) {
   const ahora = Date.now();
   const filas = [];
 
+  const vistos = new Set();   // iCalUID/id ya listados → no repetir el mismo evento
   const itemsCitas = await eventosDeCalendario(token, env.CAL_CITAS, timeMin, timeMax);
   for (const ev of itemsCitas) {
     const ini = ev.start && (ev.start.dateTime || ev.start.date);
     if (!ini) continue;                                  // cancelada sin fecha: no aporta nada
+    if (vistos.has(ev.iCalUID || ev.id) || vistos.has(ev.id)) continue;
+    vistos.add(ev.iCalUID || ev.id); vistos.add(ev.id);
     const desc = ev.description || '';
     const web = /Reservado desde el sitio web/i.test(desc);
     const t0 = new Date(ev.start.dateTime || `${ev.start.date}T00:00:00${OFF}`);
@@ -578,6 +587,9 @@ async function listarCitas(env, timeMin, timeMax) {
     for (const ev of itemsPersonal) {
       const ini = ev.start && (ev.start.dateTime || ev.start.date);
       if (!ini) continue;
+      // El mismo evento puede estar en los dos calendarios (la Dra. invita
+      // "Citas web" a una cita suya, o al revés). Ya salió arriba: no repetir.
+      if (vistos.has(ev.iCalUID || ev.id) || vistos.has(ev.id)) continue;
       if (ev.start.date) continue;                        // día completo → bloqueo (vacaciones/cerrado), no es una cita
       if (ev.transparency === 'transparent') continue;      // marcado "Disponible" → no es una cita real
       const desc = ev.description || '';
@@ -740,31 +752,55 @@ export default {
 
         const lim = s => String(s || '').slice(0, 300);
         const token = await getToken(env);
-        const res = await fetch(
-          `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(env.CAL_CITAS)}/events`,
-          {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              summary: `${lim(b.servicio)} · ${lim(b.nombre)}`,
-              location: info.nombre,          // ← define a qué sucursal pertenece
-              colorId: info.color,            // ← color distinto por sucursal
-              description: [
-                `Paciente: ${lim(b.nombre)}`,
-                `Teléfono: ${lim(b.telefono)}`,
-                `Correo: ${lim(b.email)}`,
-                `Servicio: ${lim(b.servicio)}${b.precio ? ' · ' + lim(b.precio) : ''}`,
-                `Sucursal: ${info.nombre}`,
-                `Promociones: ${b.promos === true ? 'Sí' : 'No'}`,
-                b.nota ? `Nota del paciente: ${lim(b.nota)}` : '',
-                '', 'Reservado desde el sitio web.'
-              ].filter(Boolean).join('\n'),
-              start: { dateTime: `${b.fecha}T${b.hora}:00${OFF}`, timeZone: TZ },
-              end: { dateTime: `${b.fecha}T${hhmm(mins + dur)}:00${OFF}`, timeZone: TZ }
-            })
+        const calUrl = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(env.CAL_CITAS)}/events`;
+
+        /* Anti-duplicados: el id del evento sale de fecha + hora + sucursal +
+           teléfono. Si la misma reserva llega dos veces (doble toque en
+           "Confirmar", el navegador reintenta, la red tarda y la paciente
+           vuelve a enviar), Google rechaza el segundo evento con 409 en vez de
+           crear otro — y es atómico, así que tampoco se cuela si las dos
+           peticiones llegan al mismo tiempo. */
+        const llave = [b.fecha, b.hora, suc, String(b.telefono).replace(/\D/g, '') || norm(b.email)].join('|');
+        const idFijo = 'c' + (await sha256hex(llave)).slice(0, 40);   // base32hex válido (0-9a-f)
+        const cuerpoEv = {
+        summary: `${lim(b.servicio)} · ${lim(b.nombre)}`,
+        location: info.nombre,          // ← define a qué sucursal pertenece
+        colorId: info.color,            // ← color distinto por sucursal
+        description: [
+          `Paciente: ${lim(b.nombre)}`,
+          `Teléfono: ${lim(b.telefono)}`,
+          `Correo: ${lim(b.email)}`,
+          `Servicio: ${lim(b.servicio)}${b.precio ? ' · ' + lim(b.precio) : ''}`,
+          `Sucursal: ${info.nombre}`,
+          `Promociones: ${b.promos === true ? 'Sí' : 'No'}`,
+          b.nota ? `Nota del paciente: ${lim(b.nota)}` : '',
+          '', 'Reservado desde el sitio web.'
+        ].filter(Boolean).join('\n'),
+        start: { dateTime: `${b.fecha}T${b.hora}:00${OFF}`, timeZone: TZ },
+        end: { dateTime: `${b.fecha}T${hhmm(mins + dur)}:00${OFF}`, timeZone: TZ }
+        };
+        const crear = cuerpo => fetch(calUrl, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(cuerpo)
+        });
+
+        let res = await crear({ id: idFijo, ...cuerpoEv });
+        let ev = await res.json();
+        if (res.status === 409) {
+          // Ese id ya existe. ¿Es la misma reserva viva, o una que se canceló?
+          const previa = await fetch(`${calUrl}/${idFijo}`, { headers: { Authorization: `Bearer ${token}` } });
+          const pe = previa.ok ? await previa.json() : null;
+          if (pe && pe.status !== 'cancelled') {
+            // Repetida: devolvemos la que ya está, sin crear otra.
+            let enlace = '';
+            try { enlace = await tokenCita(env, pe.id, 'citas', Math.floor(fin.getTime() / 1000) + 2 * 86400); } catch (e) {}
+            return json({ ok: true, id: pe.id, fecha: b.fecha, hora: b.hora, duracion: dur, sucursal: info.nombre, token: enlace, repetida: true }, 200, request, env);
           }
-        );
-        const ev = await res.json();
+          // La anterior se canceló y vuelve a reservar el mismo turno: id libre.
+          res = await crear(cuerpoEv);
+          ev = await res.json();
+        }
         if (!res.ok) return json({ ok: false, error: 'No se pudo guardar la cita: ' + ((ev.error && ev.error.message) || res.status) }, 502, request, env);
 
         // La cita ya quedó en el calendario. Además la registramos en la base
