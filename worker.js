@@ -2455,7 +2455,7 @@ export default {
       }
 
       /* ── un paciente firma su consentimiento (público, sin clave — el
-         acceso es el enlace firmado por el panel, que vence a los 20 min) ── */
+         acceso es el enlace firmado por el panel, que vence a los 30 min) ── */
       if (path === '/api/consentimientos' && request.method === 'POST') {
         if (!env.DB) return json({ ok: false, error: 'Falta conectar la base de datos en Cloudflare.' }, 500, request, env);
         const b = await request.json().catch(() => ({}));
@@ -2471,7 +2471,7 @@ export default {
         let tok;
         try { tok = JSON.parse(decodeURIComponent(escape(atob(crudo)))); }
         catch (e) { return json({ ok: false, error: 'Enlace inválido.' }, 400, request, env); }
-        if (!tok.t || Date.now() - tok.t > 20 * 60 * 1000) {
+        if (!tok.t || Date.now() - tok.t > 30 * 60 * 1000) {
           return json({ ok: false, error: 'Este enlace ya venció.' }, 410, request, env);
         }
 
